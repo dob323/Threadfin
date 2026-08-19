@@ -488,6 +488,30 @@ func WS(w http.ResponseWriter, r *http.Request) {
 				// }
 			}
 
+		case "saveTunerLimit":
+			// Update ONLY the tuner limit of existing playlists, with no
+			// side effects. saveFilesM3U is unusable for this: its handler
+			// resets the streaming-URL cache and runs updateUrlsJson(),
+			// which re-downloads every provider playlist and rebuilds the
+			// XEPG database - tearing down every active stream on the way
+			// (measured: both live clients dropped within 1s of the write).
+			// This command writes the field, persists settings, and touches
+			// nothing else. The new limit gates the next tune via the
+			// getTuner re-read in bufferingStream; running streams are
+			// never affected.
+			systemMutex.Lock()
+			for id, data := range request.Files.M3U {
+				if playListMap, ok := Settings.Files.M3U[id].(map[string]interface{}); ok {
+					if newData, ok := data.(map[string]interface{}); ok {
+						if t, ok := newData["tuner"]; ok {
+							playListMap["tuner"] = t
+						}
+					}
+				}
+			}
+			err = saveSettings(Settings)
+			systemMutex.Unlock()
+
 		case "saveFilesM3U":
 			// Reset cache for urls.json
 			var filename = getPlatformFile(System.Folder.Config + "urls.json")

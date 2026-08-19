@@ -232,6 +232,23 @@ func bufferingStream(playlistID string, streamingURL string, backupStream1 *Back
 		playlist = p.(Playlist)
 		Lock.Unlock()
 
+		// Re-read the tuner limit. It used to be read only once, when the
+		// playlist first activated, and the stored value was reused for as
+		// long as any stream stayed active - so a settings change could not
+		// take effect until the playlist fully drained. Re-reading here means
+		// the limit check below always uses the current setting. Existing
+		// streams are never affected: this value only gates NEW tunes.
+		{
+			var playlistType string
+			switch playlist.PlaylistID[0:1] {
+			case "M":
+				playlistType = "m3u"
+			case "H":
+				playlistType = "hdhr"
+			}
+			playlist.Tuner = getTuner(playlistID, playlistType)
+		}
+
 		// Playlist is already used for streaming
 		// Check if the URL is already streaming from another client.
 		for id := range playlist.Streams {
@@ -1412,7 +1429,11 @@ func thirdPartyBuffer(streamID int, playlistID string, useBackup bool, backupNum
 
 func getTuner(id, playlistType string) (tuner int) {
 
+	// Read buffer type AND tuner limit in one locked section, so a
+	// concurrent saveTunerLimit write (which also holds systemMutex) can
+	// never race this read.
 	var playListBuffer string
+	var tunerValue interface{}
 	systemMutex.Lock()
 	playListInterface := Settings.Files.M3U[id]
 	if playListInterface == nil {
@@ -1424,6 +1445,7 @@ func getTuner(id, playlistType string) (tuner int) {
 		} else {
 			playListBuffer = "-"
 		}
+		tunerValue = playListMap["tuner"]
 	}
 	systemMutex.Unlock()
 
@@ -1434,12 +1456,30 @@ func getTuner(id, playlistType string) (tuner int) {
 
 	case "threadfin", "ffmpeg", "vlc":
 
-		i, err := strconv.Atoi(getProviderParameter(id, playlistType, "tuner"))
-		if err == nil {
-			tuner = i
-		} else {
-			ShowError(err, 0)
+		// The value arrives as float64 from JSON files, and may be an int
+		// or a numeric string depending on which writer last touched it.
+		switch v := tunerValue.(type) {
+		case int:
+			tuner = v
+		case float64:
+			tuner = int(v)
+		case string:
+			i, err := strconv.Atoi(v)
+			if err == nil {
+				tuner = i
+			} else {
+				ShowError(err, 0)
+				tuner = 1
+			}
+		default:
 			tuner = 1
+		}
+
+		// 0 is meaningful: refuse all NEW tunes on this playlist (used by
+		// an external governor when a shared upstream budget is exhausted).
+		// Negative values are nonsense and clamp to 0.
+		if tuner < 0 {
+			tuner = 0
 		}
 
 	}
